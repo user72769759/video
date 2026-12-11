@@ -153,6 +153,7 @@ aside{background:var(--p1);min-height:0;overflow:auto}
 body.razor .clip,body.razor .clip .h{cursor:crosshair}
 .clip.bad{animation:bad .35s}
 @keyframes bad{25%{transform:translateX(-4px)}75%{transform:translateX(4px)}}
+.marquee{position:absolute;border:1px solid var(--ink);background:color-mix(in srgb,var(--ink) 10%,transparent);pointer-events:none;z-index:7;border-radius:2px}
 #ph{position:absolute;top:0;bottom:0;width:1px;background:var(--ac);pointer-events:none;z-index:6}
 #ph i{position:absolute;top:0;left:-6px;width:13px;height:15px;background:var(--ac);clip-path:polygon(0 0,100% 0,100% 60%,50% 100%,0 60%)}
 
@@ -347,6 +348,9 @@ const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).
 
 let W = 1920, H = 1080;
 let media = [], clips = [], sel = null;
+let selIds = new Set(), clipboard = [];
+const selClips = () => clips.filter(c => selIds.has(c.id));
+function pruneSel() { selIds = new Set([...selIds].filter(id => clipById(id))); if (!selIds.has(sel)) sel = [...selIds].pop() || null; }
 let T = 0, playing = false, playStartT = 0, playStartWall = 0;
 let pps = 60, tool = 'select', snapOn = true;
 let undoStack = [], redoStack = [];
@@ -539,7 +543,7 @@ function removeMedia(id) {
   undoStack = []; redoStack = []; updUndo();
   media = media.filter(x => x.id !== id);
   if (m) URL.revokeObjectURL(m.url);
-  if (!clipById(sel)) sel = null;
+  pruneSel();
   dbDel('media', id);
   renderBin(); renderTimeline(); renderInspector();
 }
@@ -581,7 +585,7 @@ function snapshot() {
 }
 function restore(json) {
   clips = JSON.parse(json);
-  if (!clipById(sel)) sel = null;
+  pruneSel();
   renderTimeline(); renderInspector(); updUndo();
 }
 function undo() { if (!undoStack.length) return; redoStack.push(JSON.stringify(clips)); restore(undoStack.pop()); }
@@ -599,27 +603,55 @@ function splitClip(c, t) {
   return n;
 }
 function splitAtPlayhead() {
-  const s = clipById(sel);
-  const targets = s && isActive(s, T) ? [s] : clips.filter(c => isActive(c, T));
+  const picked = selClips().filter(c => isActive(c, T));
+  const targets = picked.length ? picked : clips.filter(c => isActive(c, T));
   if (!targets.length) return;
   snapshot();
   targets.forEach(c => splitClip(c, T));
   renderTimeline(); renderInspector();
 }
-function deleteSel(ripple) {
-  const c = clipById(sel); if (!c) return;
+function deleteSel(ripple, quiet) {
+  const list = selClips(); if (!list.length) return;
   snapshot();
-  clips = clips.filter(x => x !== c);
-  if (ripple) clips.forEach(o => { if (o.track === c.track && o.start >= c.start + c.dur - 1e-6) o.start -= c.dur; });
-  sel = null; renderTimeline(); renderInspector();
+  clips = clips.filter(x => !selIds.has(x.id));
+  if (ripple) [...list].sort((a, b) => b.start - a.start).forEach(c =>
+    clips.forEach(o => { if (o.track === c.track && o.start >= c.start + c.dur - 1e-6) o.start -= c.dur; }));
+  sel = null; selIds.clear(); renderTimeline(); renderInspector(); updNav();
+  if (!quiet && list.length > 1) toast(`클립 ${list.length}개를 지웠어요`);
+}
+function copySel() {
+  const list = selClips(); if (!list.length) return false;
+  clipboard = JSON.parse(JSON.stringify(list));
+  return true;
+}
+// paste a group keeping relative timing and tracks; if it would overlap, put it after the end of those tracks
+function pasteClips(list, base) {
+  if (!list.length) return;
+  const m0 = Math.min(...list.map(c => c.start));
+  const make = b => list.map(c => Object.assign(JSON.parse(JSON.stringify(c)), { id: nid('c'), start: c.start - m0 + b }));
+  let out = make(base), moved = false;
+  if (out.some(n => overlaps(n))) {
+    base = Math.max(...[...new Set(list.map(c => c.track))].map(trackEnd));
+    out = make(base); moved = true;
+  }
+  snapshot();
+  clips.push(...out);
+  selIds = new Set(out.map(n => n.id)); sel = out[out.length - 1].id;
+  renderTimeline(); renderInspector(); updNav();
+  toast(moved ? '겹치지 않게 트랙 끝에 붙여넣었어요' : `클립 ${out.length}개를 붙여넣었어요`);
 }
 function duplicateSel() {
-  const c = clipById(sel); if (!c) return;
-  const n = JSON.parse(JSON.stringify(c)); n.id = nid('c'); n.start = c.start + c.dur;
-  if (overlaps(n)) n.start = trackEnd(c.track);
-  snapshot(); clips.push(n); select(n.id);
+  const list = selClips(); if (!list.length) return;
+  pasteClips(list, Math.max(...list.map(c => c.start + c.dur)));
 }
-function select(id) { sel = id; renderTimeline(); renderInspector(); updNav(); }
+function select(id, add) {
+  if (add && id) {
+    if (selIds.has(id)) { selIds.delete(id); sel = sel === id ? [...selIds].pop() || null : sel; }
+    else { selIds.add(id); sel = id; }
+  } else { selIds = new Set(id ? [id] : []); sel = id; }
+  renderTimeline(); renderInspector(); updNav();
+}
+function selectAll() { selIds = new Set(clips.map(c => c.id)); sel = clips.length ? clips[clips.length - 1].id : null; renderTimeline(); renderInspector(); updNav(); }
 
 /* ---------- transport ---------- */
 function play() {
@@ -727,8 +759,8 @@ function render() {
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText('미디어를 가져와 타임라인에 놓으세요', W / 2, H / 2);
   }
-  const b = boxes.find(b => b.id === sel);
-  if (b) {
+  for (const b of boxes) {
+    if (!selIds.has(b.id)) continue;
     const k = W / (cv.clientWidth || W);
     ctx.save(); ctx.translate(b.cx, b.cy); ctx.rotate(b.rot);
     const w = b.w * b.s, h = b.h * b.s;
@@ -827,7 +859,7 @@ function trackAtY(y) {
 }
 function snapTargets(ex) {
   const pts = [0, T];
-  clips.forEach(c => { if (c.id !== ex) pts.push(c.start, c.start + c.dur); });
+  clips.forEach(c => { if (ex instanceof Set ? !ex.has(c.id) : c.id !== ex) pts.push(c.start, c.start + c.dur); });
   return pts;
 }
 function snapEdge(ex, t) {
@@ -836,10 +868,10 @@ function snapEdge(ex, t) {
   for (const p of snapTargets(ex)) { const d = Math.abs(t - p); if (d < best) { best = d; out = p; } }
   return out;
 }
-function snapMove(c, ns) {
+function snapMove(c, ns, ex) {
   if (!snapOn) return ns;
   const thr = 8 / pps; let best = thr, out = ns;
-  for (const p of snapTargets(c.id)) {
+  for (const p of snapTargets(ex || c.id)) {
     if (Math.abs(ns - p) < best) { best = Math.abs(ns - p); out = p; }
     if (Math.abs(ns + c.dur - p) < best) { best = Math.abs(ns + c.dur - p); out = p - c.dur; }
   }
@@ -860,7 +892,7 @@ function drawWave(cnv, c, m) {
 const waveCache = new Map();
 function clipEl(c) {
   const d = document.createElement('div');
-  d.className = 'clip t-' + c.type + (c.id === sel ? ' sel' : '');
+  d.className = 'clip t-' + c.type + (selIds.has(c.id) ? ' sel' : '');
   d.dataset.id = c.id;
   const w = Math.max(3, c.dur * pps);
   d.style.left = c.start * pps + 'px'; d.style.width = w + 'px';
@@ -897,7 +929,7 @@ function renderTimeline() {
   }
   lanes.replaceChildren(frag);
   $('#exportBtn').disabled = !clips.length;
-  $('#delBtn').disabled = !sel;
+  $('#delBtn').disabled = !selIds.size;
   invalidate(); scheduleSave();
   $('#dur').textContent = tc(end);
   drawRuler(); updatePlayhead();
@@ -950,13 +982,74 @@ function startScrub(e) {
 }
 ruler.addEventListener('pointerdown', e => { if (e.button === 0) startScrub(e); });
 
+function startMarquee(e) {
+  const add = e.shiftKey || e.metaKey || e.ctrlKey;
+  const base = add ? new Set(selIds) : new Set();
+  const x0 = e.clientX, y0 = e.clientY;
+  let box = null;
+  const mv = ev => {
+    if (!box) {
+      if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
+      box = document.createElement('div'); box.className = 'marquee'; content.appendChild(box);
+    }
+    const cr = content.getBoundingClientRect(), lr = lanes.getBoundingClientRect();
+    const xa = Math.min(x0, ev.clientX) - cr.left, xb = Math.max(x0, ev.clientX) - cr.left;
+    const ya = Math.min(y0, ev.clientY), yb = Math.max(y0, ev.clientY);
+    Object.assign(box.style, { left: xa + 'px', width: xb - xa + 'px', top: ya - cr.top + 'px', height: yb - ya + 'px' });
+    const ta = xa / pps, tb = xb / pps, lh = lanes.firstElementChild.offsetHeight;
+    const ia = Math.floor((ya - lr.top) / lh), ib = Math.floor((yb - lr.top) / lh);
+    selIds = new Set(base);
+    clips.forEach(c => {
+      const ti = TRACKS.findIndex(t => t.id === c.track);
+      if (ti >= ia && ti <= ib && c.start < tb && c.start + c.dur > ta) selIds.add(c.id);
+    });
+    lanes.querySelectorAll('.clip').forEach(d => d.classList.toggle('sel', selIds.has(d.dataset.id)));
+  };
+  addEventListener('pointermove', mv);
+  addEventListener('pointerup', ev => {
+    removeEventListener('pointermove', mv);
+    if (!box) { if (!add) select(null); seek(xToT(ev.clientX)); return; }
+    box.remove();
+    sel = clips.filter(c => selIds.has(c.id)).sort((a, b) => b.start - a.start)[0]?.id || null;
+    renderTimeline(); renderInspector(); updNav();
+  }, { once: true });
+}
+function groupMove(e, c, t0, before) {
+  const group = selClips();
+  const orig = new Map(group.map(g => [g.id, { start: g.start, track: g.track }]));
+  const minStart = Math.min(...group.map(g => g.start));
+  const ti = id => TRACKS.findIndex(t => t.id === id);
+  const grab = t0 - c.start, sx = e.clientX, o = orig.get(c.id);
+  let moved = false, dIdx = 0;
+  const onMove = ev => {
+    if (!moved && Math.abs(ev.clientX - sx) < 3 && trackAtY(ev.clientY).id === o.track) return;
+    moved = true;
+    let d = snapMove(c, Math.max(0, xToT(ev.clientX) - grab), selIds) - o.start;
+    d = Math.max(d, -minStart);
+    const want = ti(trackAtY(ev.clientY).id) - ti(o.track);
+    if (group.every(g => { const n = TRACKS[ti(orig.get(g.id).track) + want]; return n && n.k === kindOf(g); })) dIdx = want;
+    group.forEach(g => { const og = orig.get(g.id); g.start = og.start + d; g.track = TRACKS[ti(og.track) + dIdx].id; patchClipEl(g); });
+  };
+  addEventListener('pointermove', onMove);
+  addEventListener('pointerup', () => {
+    removeEventListener('pointermove', onMove);
+    if (!moved) { select(c.id); return; }   // plain click inside a group picks just that clip
+    const others = clips.filter(x => !selIds.has(x.id));
+    if (group.some(g => overlaps(g, others))) {
+      group.forEach(g => Object.assign(g, orig.get(g.id)));
+      renderTimeline(); toast('다른 클립과 겹쳐서 원래 자리로 되돌렸어요'); return;
+    }
+    if (JSON.stringify(clips) !== before) { undoStack.push(before); redoStack = []; updUndo(); }
+    renderTimeline(); renderInspector();
+  }, { once: true });
+}
 lanes.addEventListener('pointerdown', e => {
   if (e.button !== 0 || exporting) return;
   const cd = e.target.closest('.clip');
   const t0 = xToT(e.clientX);
   const touch = e.pointerType === 'touch';
   if (!cd) {
-    if (!touch) { if (sel) select(null); startScrub(e); return; }
+    if (!touch) { startMarquee(e); return; }
     // touch: let the timeline pan; a tap (no movement) seeks
     const x0 = e.clientX, y0 = e.clientY;
     addEventListener('pointerup', ev => {
@@ -971,10 +1064,14 @@ lanes.addEventListener('pointerdown', e => {
     if (st > c.start + 1 / FPS && st < c.start + c.dur - 1 / FPS) { snapshot(); splitClip(c, st); renderTimeline(); renderInspector(); }
     return;
   }
-  if (sel !== c.id) select(c.id);
+  if (!touch && (e.shiftKey || e.metaKey || e.ctrlKey)) { select(c.id, true); return; }
+  const wasGroup = selIds.has(c.id) && selIds.size > 1;
+  if (!selIds.has(c.id)) select(c.id);
+  else if (sel !== c.id) { sel = c.id; renderInspector(); }
   const mode = e.target.classList.contains('l') ? 'l' : e.target.classList.contains('r') ? 'r' : 'move';
   const before = JSON.stringify(clips);
   const o = { start: c.start, dur: c.dur, in: c.in, track: c.track };
+  if (mode === 'move' && wasGroup) { groupMove(e, c, t0, before); return; }
   const grab = t0 - c.start;
   let moved = false;
   const sx = e.clientX;
@@ -1085,6 +1182,14 @@ function col(k, label) {
 }
 function renderInspector() {
   const c = clipById(sel);
+  if (c && selIds.size > 1) {
+    const list = selClips(), a = Math.min(...list.map(x => x.start)), b = Math.max(...list.map(x => x.start + x.dur));
+    insp.innerHTML = `<div class="ihead"><b>클립 ${list.length}개 선택</b></div>
+      <div class="meta mono">${tc(a)} → ${tc(b)}</div>
+      <div class="btns"><button data-act="copy">복사</button><button data-act="dup">복제</button><button data-act="del">삭제</button></div>
+      <div class="empty">함께 옮기거나 지울 수 있어요.<br>클립 하나만 누르면 세부 속성이 열려요</div>`;
+    return;
+  }
   if (!c) {
     insp.innerHTML = `<div class="empty">클립을 선택하면<br>여기서 속성을 바꿀 수 있어요</div>
       <div class="kb"><h4>단축키</h4>
@@ -1095,7 +1200,12 @@ function renderInspector() {
         <div><kbd>Del</kbd>삭제 &nbsp;<kbd>⇧Del</kbd>빈틈 없이</div>
         <div><kbd>←</kbd><kbd>→</kbd>1프레임 (⇧ 1초)</div>
         <div><kbd>↑</kbd><kbd>↓</kbd>이전 / 다음 편집점</div>
-        <div><kbd>⌘D</kbd>복제 &nbsp;<kbd>⌘Z</kbd>실행 취소</div>
+        <div><kbd>⌘C</kbd>복사 &nbsp;<kbd>⌘X</kbd>잘라내기</div>
+        <div><kbd>⌘V</kbd>재생헤드에 붙여넣기</div>
+        <div><kbd>⌘A</kbd>전체 선택 &nbsp;<kbd>⌘D</kbd>복제</div>
+        <div><kbd>⇧</kbd>/<kbd>⌘</kbd>+클릭 여러 개 선택</div>
+        <div>빈 곳을 끌면 범위 선택</div>
+        <div><kbd>⌘Z</kbd>실행 취소</div>
         <div><kbd>⌘</kbd>+휠 타임라인 확대</div>
       </div></div>`;
     return;
@@ -1170,6 +1280,7 @@ insp.addEventListener('click', e => {
   const c = clipById(sel); if (!c) return;
   if (a === 'split') { if (isActive(c, T)) { snapshot(); splitClip(c, T); renderTimeline(); renderInspector(); } }
   else if (a === 'dup') duplicateSel();
+  else if (a === 'copy') { if (copySel()) toast(`클립 ${clipboard.length}개를 복사했어요`); }
   else if (a === 'del') deleteSel(false);
   else if (a === 'resetfx') { snapshot(); Object.assign(c, { bri: 100, con: 100, sat: 100 }); renderInspector(); }
   else if (a === 'resetxf') { snapshot(); Object.assign(c, { x: 0, y: 0, scale: 100, rot: 0, opacity: 1 }); renderInspector(); }
@@ -1205,7 +1316,7 @@ async function startExport() {
   ensureAudio(); if (AC) await AC.resume();
   const mime = pickMime();
   mbox.innerHTML = `<h3>내보내는 중…</h3><div class="bar"><i id="exBar"></i></div><p id="exTxt" class="mono">준비 중</p><div class="acts"><button data-x="cancel">취소</button></div>`;
-  cancelled = false; sel = null; renderTimeline(); renderInspector();
+  cancelled = false; sel = null; selIds.clear(); renderTimeline(); renderInspector();
   setRS(1);
   seek(0); syncMedia(); await wait(700);
   const vs = cv.captureStream(FPS);
@@ -1301,6 +1412,10 @@ addEventListener('keydown', e => {
   else if (mod && code === 'KeyY') { e.preventDefault(); redo(); }
   else if (mod && code === 'KeyK') { e.preventDefault(); splitAtPlayhead(); }
   else if (mod && code === 'KeyD') { e.preventDefault(); duplicateSel(); }
+  else if (mod && code === 'KeyC') { if (copySel()) { e.preventDefault(); toast(`클립 ${clipboard.length}개를 복사했어요`); } }
+  else if (mod && code === 'KeyX') { if (copySel()) { e.preventDefault(); deleteSel(false, true); toast(`클립 ${clipboard.length}개를 잘라냈어요`); } }
+  else if (mod && code === 'KeyV') { if (clipboard.length) { e.preventDefault(); pasteClips(clipboard, T); } }
+  else if (mod && code === 'KeyA') { e.preventDefault(); selectAll(); }
   else if (mod) return;
   else if (code === 'KeyV') setTool('select');
   else if (code === 'KeyC') setTool('razor');
@@ -1402,7 +1517,7 @@ $('#newBtn').onclick = async () => {
   for (const [, r] of els) if (r.el.pause) { r.el.pause(); r.el.removeAttribute('src'); r.el.remove(); }
   els.clear(); waveCache.clear();
   media.forEach(m => URL.revokeObjectURL(m.url));
-  media = []; clips = []; sel = null; undoStack = []; redoStack = []; T = 0;
+  media = []; clips = []; sel = null; selIds.clear(); clipboard = []; undoStack = []; redoStack = []; T = 0;
   $('#projName').value = '제목 없는 프로젝트';
   await dbTx('media', 'readwrite', s => s.clear()); await dbTx('kv', 'readwrite', s => s.clear());
   renderBin(); renderTimeline(); renderInspector(); updUndo();
